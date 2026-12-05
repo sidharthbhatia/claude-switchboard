@@ -11,19 +11,28 @@ A tiny Mac menu bar app that turns Claude Code skills and MCP servers on and off
 - Start at Login (on at first run; turn it off under the gear), Uninstall and Quit.
 - No Accessibility or Automation permission. A single Swift file with no dependencies.
 
-## Build and install
+## Install
 
-Needs macOS 13 or newer and the Xcode Command Line Tools (`xcode-select --install`).
+Needs macOS 13 or newer. Paste this into Terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sidharthbhatia/claude-switchboard/main/install.sh | bash
+```
+
+It installs into `~/Applications` without sudo and opens the app. Look for the grid of nine dots in the menu bar. Run the same line again to update.
+
+The app is ad-hoc signed and not notarized. If you download the zip from Releases in a browser instead, macOS will block the first launch: allow it under System Settings > Privacy & Security > Open Anyway. The Intel build has not been run on an Intel Mac.
+
+## Build it yourself
+
+Needs the Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/sidharthbhatia/claude-switchboard.git
 cd claude-switchboard
 ./build.sh
 ditto -x -k dist/ClaudeSwitchboard.zip ~/Applications
-open "$HOME/Applications/Claude Switchboard.app"
 ```
-
-The build is ad-hoc signed and not notarized. It has not been run on an Intel Mac.
 
 ## What it changes
 
