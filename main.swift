@@ -1,4 +1,4 @@
-// Claude Switchboard: turn Claude Code skills and MCP servers on and off from the menu bar.
+// Claude Switchboard: turn Claude Code skills, MCP servers and plugins on and off from the menu bar.
 import Cocoa
 import SwiftUI
 import ServiceManagement
@@ -12,6 +12,7 @@ let onDir = home.appendingPathComponent(".claude/skills")
 let offDir = home.appendingPathComponent(".claude/skills-off")
 let settingsLink = home.appendingPathComponent(".claude/settings.json")
 let configFile = home.appendingPathComponent(".claude.json")
+let installedFile = home.appendingPathComponent(".claude/plugins/installed_plugins.json")
 
 struct Failure: LocalizedError {
     let errorDescription: String?
@@ -93,9 +94,10 @@ func servers() throws -> [(name: String, on: Bool)] {
         .map { ($0, !off.contains($0)) }
 }
 
-/// Replaces one top-level value in a JSON object and leaves every other byte alone,
+/// Replaces (or adds) one value in a JSON object and leaves every other byte alone,
 /// so the order and layout of the user's settings file survive.
-func splice(_ text: [UInt8], key: String, value: [UInt8]) throws -> [UInt8] {
+/// `change` gets the old value's bytes, or nil if the key is new.
+func splice(_ text: [UInt8], key: String, indent: String = "  ", change: ([UInt8]?) throws -> [UInt8]) throws -> [UInt8] {
     var depth = 0, i = 0
     var valueStart: Int?, valueEnd: Int?
     var last = 0          // end of the latest non-blank byte
@@ -125,7 +127,8 @@ func splice(_ text: [UInt8], key: String, value: [UInt8]) throws -> [UInt8] {
             depth -= 1
             if depth == 0 && !found {
                 let empty = last > 0 && text[last - 1] == UInt8(ascii: "{")
-                let addition = Array("\(empty ? "" : ",")\n  \"\(key)\": ".utf8) + value + [10]
+                let addition = Array("\(empty ? "" : ",")\n\(indent)\"\(key)\": ".utf8) + (try change(nil))
+                    + Array("\n\(indent.dropLast(2))".utf8)
                 return Array(text[..<last]) + addition + Array(text[i...])
             }
         }
@@ -133,14 +136,40 @@ func splice(_ text: [UInt8], key: String, value: [UInt8]) throws -> [UInt8] {
         if ![32, 9, 10, 13].contains(c) { last = i }
     }
     guard let start = valueStart, let end = valueEnd else { throw Failure("Could not edit settings.json, so nothing was changed.") }
-    return Array(text[..<start]) + value + Array(text[end...])
+    return Array(text[..<start]) + (try change(Array(text[start..<end]))) + Array(text[end...])
+}
+
+/// settings.json as it is now (`{}` if there is none).
+func readSettings() throws -> (file: URL, data: Data, json: [String: Any]) {
+    let file = settingsLink.resolvingSymlinksInPath()
+    let data = fm.fileExists(atPath: file.path) ? try Data(contentsOf: file) : Data("{}\n".utf8)
+    return (file, data, try object(data, file))
+}
+
+/// Writes the new settings only if they parse to exactly what was intended, keeping a backup.
+func writeSettings(_ updated: Data, to file: URL, expected: [String: Any]) throws {
+    guard NSDictionary(dictionary: try object(updated, file)).isEqual(to: expected) else {
+        throw Failure("The edit to settings.json did not check out, so nothing was changed.")
+    }
+    let exists = fm.fileExists(atPath: file.path)
+    try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let temp = file.deletingLastPathComponent().appendingPathComponent("settings.json.\(UUID().uuidString).tmp")
+    defer { try? fm.removeItem(at: temp) }
+    let mode = exists ? try fm.attributesOfItem(atPath: file.path)[.posixPermissions] : 0o600
+    if exists {
+        let backup = file.appendingPathExtension("bak")
+        try? fm.removeItem(at: backup)
+        try fm.copyItem(at: file, to: backup)
+    }
+    guard fm.createFile(atPath: temp.path, contents: updated, attributes: [.posixPermissions: mode ?? 0o600]) else {
+        throw Failure("Could not write a temporary file next to settings.json.")
+    }
+    guard rename(temp.path, file.path) == 0 else { throw Failure("Could not replace settings.json.") }
 }
 
 func setServers(_ names: [String], on: Bool) throws {
-    let file = settingsLink.resolvingSymlinksInPath()
-    let exists = fm.fileExists(atPath: file.path)
-    let original = exists ? try Data(contentsOf: file) : Data("{}\n".utf8)
-    var expected = try object(original, file)
+    let (file, original, settings) = try readSettings()
+    var expected = settings
     if let current = expected["deniedMcpServers"], !(current is [[String: Any]]) {
         throw Failure("deniedMcpServers in settings.json has an unexpected shape, so nothing was changed.")
     }
@@ -158,24 +187,47 @@ func setServers(_ names: [String], on: Bool) throws {
         return text.split(separator: "\n").map { "    " + $0 }.joined(separator: "\n")
     }
     let value = items.isEmpty ? "[]" : "[\n" + items.joined(separator: ",\n") + "\n  ]"
-    let updated = Data(try splice([UInt8](original), key: "deniedMcpServers", value: Array(value.utf8)))
-    guard NSDictionary(dictionary: try object(updated, file)).isEqual(to: expected) else {
-        throw Failure("The edit to settings.json did not check out, so nothing was changed.")
-    }
+    let updated = try splice([UInt8](original), key: "deniedMcpServers") { _ in Array(value.utf8) }
+    try writeSettings(Data(updated), to: file, expected: expected)
+}
 
-    try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let temp = file.deletingLastPathComponent().appendingPathComponent("settings.json.\(UUID().uuidString).tmp")
-    defer { try? fm.removeItem(at: temp) }
-    let mode = exists ? try fm.attributesOfItem(atPath: file.path)[.posixPermissions] : 0o600
-    if exists {
-        let backup = file.appendingPathExtension("bak")
-        try? fm.removeItem(at: backup)
-        try fm.copyItem(at: file, to: backup)
+// MARK: Plugins
+
+struct Plugin { let id: String; let name: String; let on: Bool }
+
+/// Claude Code loads a plugin only when enabledPlugins has a value for it other than false.
+func isEnabled(_ value: Any?) -> Bool { value != nil && (value as? Bool) != false }
+
+/// The plugins installed for this user. Project-only installs belong to their project.
+func plugins() throws -> [Plugin] {
+    let installed = try load(installedFile)["plugins"] as? [String: Any] ?? [:]
+    let ids = installed.filter { ($0.value as? [[String: Any]] ?? []).contains { $0["scope"] as? String == "user" } }.map(\.key)
+    let enabled = try readSettings().json["enabledPlugins"] as? [String: Any] ?? [:]
+    let short = { (id: String) in String(id.prefix { $0 != "@" }) }
+    let repeats = Dictionary(grouping: ids, by: short).filter { $0.value.count > 1 }
+    // The marketplace is shown only when two plugins share a name.
+    return ids.map { Plugin(id: $0, name: repeats[short($0)] == nil ? short($0) : $0, on: isEnabled(enabled[$0])) }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+}
+
+func setPlugins(_ ids: [String], on: Bool) throws {
+    let (file, original, settings) = try readSettings()
+    var expected = settings
+    if let current = expected["enabledPlugins"], !(current is [String: Any]) {
+        throw Failure("enabledPlugins in settings.json has an unexpected shape, so nothing was changed.")
     }
-    guard fm.createFile(atPath: temp.path, contents: updated, attributes: [.posixPermissions: mode ?? 0o600]) else {
-        throw Failure("Could not write a temporary file next to settings.json.")
+    var enabled = expected["enabledPlugins"] as? [String: Any] ?? [:]
+    let changing = ids.filter { isEnabled(enabled[$0]) != on }
+    if changing.isEmpty { return }
+    changing.forEach { enabled[$0] = on }
+    expected["enabledPlugins"] = enabled
+
+    let updated = try splice([UInt8](original), key: "enabledPlugins") { old in
+        try changing.reduce(old ?? Array("{}".utf8)) { inner, id in
+            try splice(inner, key: id, indent: "    ") { _ in Array("\(on)".utf8) }
+        }
     }
-    guard rename(temp.path, file.path) == 0 else { throw Failure("Could not replace settings.json.") }
+    try writeSettings(Data(updated), to: file, expected: expected)
 }
 
 // MARK: Menu
@@ -209,6 +261,9 @@ final class Model: ObservableObject {
     @Published var allSkills: [Skill] = []
     @Published var allServers: [Server] = []
     @Published var serverError: String?
+    @Published var allPlugins: [Plugin] = []
+    @Published var pluginError: String?
+    @Published var pluginsChanged = false
     @Published var tab = 0
     @Published var search = ""
     @Published var open: Set<String> = []     // expanded groups
@@ -221,7 +276,15 @@ final class Model: ObservableObject {
         allSkills = skills()
         do { allServers = try servers().map { Server(name: $0.name, on: $0.on) }; serverError = nil }
         catch { allServers = []; serverError = error.localizedDescription }
+        do { allPlugins = try plugins(); pluginError = nil }
+        catch { allPlugins = []; pluginError = error.localizedDescription }
         atLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func setPlugin(_ ids: [String], on: Bool) {
+        guard allPlugins.contains(where: { ids.contains($0.id) && $0.on != on }) else { return }
+        do { try setPlugins(ids, on: on); pluginsChanged = true; reload() }
+        catch { reload(); report(error.localizedDescription) }
     }
 
     func setSkills(_ names: [String], on: Bool) {
@@ -283,11 +346,12 @@ struct Panel: View {
             }
             Picker("", selection: $model.tab) {
                 Text("Skills \(model.allSkills.filter(\.on).count)/\(model.allSkills.count)").tag(0)
-                Text("MCP Servers \(model.allServers.filter(\.on).count)/\(model.allServers.count)").tag(1)
+                Text("MCP \(model.allServers.filter(\.on).count)/\(model.allServers.count)").tag(1)
+                Text("Plugins \(model.allPlugins.filter(\.on).count)/\(model.allPlugins.count)").tag(2)
             }.pickerStyle(.segmented).labelsHidden()
             TextField("Search", text: $model.search).textFieldStyle(.roundedBorder)
             HStack {
-                let names = model.tab == 0 ? model.allSkills.map(\.name).filter(matches) : model.allServers.map(\.name).filter(matches)
+                let names = shown()
                 let word = model.search.isEmpty ? "All" : "Shown"
                 Button("\(word) On") { apply(names, true) }
                 Button("\(word) Off") { apply(names, false) }
@@ -295,20 +359,40 @@ struct Panel: View {
             }.controlSize(.small)
             Divider()
             if scrolls { ScrollView { list.padding(.trailing, 12) } } else { list.padding(.trailing, 12); Spacer(minLength: 0) }
-            if model.serversChanged || model.skillsChanged {
+            if model.serversChanged || model.skillsChanged || model.pluginsChanged {
                 Divider()
-                Text(model.serversChanged ? "Restart Claude Code to apply MCP changes" : "Open sessions may need a restart")
+                Text(model.serversChanged || model.pluginsChanged ? "Restart Claude Code to apply changes" : "Open sessions may need a restart")
                     .font(.caption).foregroundColor(.secondary)
             }
         }
         .padding(12).frame(width: Panel.size.width, height: Panel.size.height)
     }
 
-    func apply(_ names: [String], _ on: Bool) { model.tab == 0 ? model.setSkills(names, on: on) : model.setMCP(names, on: on) }
+    /// What All On / All Off act on: the current tab's matches (plugins by id).
+    func shown() -> [String] {
+        switch model.tab {
+        case 0: return model.allSkills.map(\.name).filter(matches)
+        case 1: return model.allServers.map(\.name).filter(matches)
+        default: return model.allPlugins.filter { matches($0.name) }.map(\.id)
+        }
+    }
+
+    func apply(_ names: [String], _ on: Bool) {
+        switch model.tab {
+        case 0: model.setSkills(names, on: on)
+        case 1: model.setMCP(names, on: on)
+        default: model.setPlugin(names, on: on)
+        }
+    }
 
     @ViewBuilder var list: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.tab == 1 {
+            if model.tab == 2 {
+                if let error = model.pluginError { Text(error).foregroundColor(.secondary) }
+                ForEach(model.allPlugins.filter { matches($0.name) }, id: \.id) { plugin in
+                    SwitchRow(title: plugin.name, on: plugin.on) { model.setPlugin([plugin.id], on: $0) }
+                }
+            } else if model.tab == 1 {
                 if let error = model.serverError { Text(error).foregroundColor(.secondary) }
                 ForEach(model.allServers.filter { matches($0.name) }, id: \.name) { server in
                     SwitchRow(title: server.name, on: server.on) { model.setMCP([server.name], on: $0) }
@@ -404,7 +488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func welcome() {
         confirm("\(appName) is in your menu bar",
-                "Click the grid of nine dots at the top of the screen to switch skills and MCP servers. Restart Claude Code after changing MCP servers. It starts at login; you can turn that off under the gear.",
+                "Click the grid of nine dots at the top of the screen to switch skills, MCP servers and plugins. Restart Claude Code after changing MCP servers or plugins. It starts at login; you can turn that off under the gear.",
                 buttons: ["OK"])
     }
 
@@ -434,7 +518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func uninstall() {
-        guard confirm("Uninstall \(appName)?", "This removes the login item and settings, and moves the app to the Trash. Your skills and MCP servers stay as they are now.",
+        guard confirm("Uninstall \(appName)?", "This removes the login item and settings, and moves the app to the Trash. Your skills, MCP servers and plugins stay as they are now.",
                       buttons: ["Uninstall", "Cancel"]) else { return }
         try? SMAppService.mainApp.unregister()
         if let id = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: id) }
@@ -464,18 +548,24 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--snapshot" 
     exit(0)
 }
 
-// Command line, for testing: --list, --skill on|off <name>, --mcp on|off <name>
+// Command line, for testing: --list, --skill on|off <name>, --mcp on|off <name>, --plugin on|off <name@marketplace>
 let args = Array(CommandLine.arguments.dropFirst())
-if let first = args.first, ["--list", "--skill", "--mcp"].contains(first) {
+if let first = args.first, ["--list", "--skill", "--mcp", "--plugin"].contains(first) {
     do {
         if first == "--list" {
             let (groups, singles) = grouped(skills())
             for (name, members) in groups { print("group \(name): " + members.map { "\($0.name)=\($0.on ? "on" : "off")" }.joined(separator: " ")) }
             singles.forEach { print("skill \($0.name)=\($0.on ? "on" : "off")") }
             try servers().forEach { print("mcp \($0.name)=\($0.on ? "on" : "off")") }
+            try plugins().forEach { print("plugin \($0.id)=\($0.on ? "on" : "off")") }
         } else {
-            guard args.count == 3, ["on", "off"].contains(args[1]) else { throw Failure("usage: --skill|--mcp on|off <name>") }
-            if first == "--skill" { try setSkill(args[2], on: args[1] == "on") } else { try setServers([args[2]], on: args[1] == "on") }
+            guard args.count == 3, ["on", "off"].contains(args[1]) else { throw Failure("usage: --skill|--mcp|--plugin on|off <name>") }
+            let on = args[1] == "on"
+            switch first {
+            case "--skill": try setSkill(args[2], on: on)
+            case "--mcp": try setServers([args[2]], on: on)
+            default: try setPlugins([args[2]], on: on)
+            }
         }
         exit(0)
     } catch {
